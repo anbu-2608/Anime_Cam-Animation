@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Jeet AR - Hovering Jutsu Engine</title>
+  
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+
+  <style>
+    body { margin: 0; overflow: hidden; background: #000; font-family: 'Courier New', monospace; }
+
+    #v_src, #out {
+      position: absolute; top: 0; left: 0;
+      width: 100vw; height: 100vh;
+      object-fit: cover;
+    }
+    /* Camera feed is mirrored */
+    #v_src { transform: scaleX(-1); }
+    /* Canvas is NOT mirrored — we handle mirroring inside drawImage calls */
+    #out { z-index: 2; pointer-events: none; }
+
+    /* Videos are hidden DOM elements — used only as canvas texture source */
+    .fx-src {
+      position: absolute;
+      width: 1px; height: 1px;
+      opacity: 0; pointer-events: none;
+      left: -9999px; top: -9999px;
+    }
+
+    #combat_log {
+      position: absolute; top: 30px; left: 30px; z-index: 50;
+      background: rgba(5,0,15,0.8);
+      border: 1px solid rgba(255,255,255,0.2);
+      border-left: 6px solid #8a2be2;
+      padding: 15px 25px; border-radius: 0 8px 8px 0;
+      backdrop-filter: blur(4px);
+      transition: all 0.3s cubic-bezier(0.175,0.885,0.32,1.275);
+    }
+    .log-title { font-size: 14px; color: #fff; opacity: 0.6; margin-bottom: 5px; letter-spacing: 2px; }
+    .log-msg   { font-size: 20px; font-weight: 900; color: #e024ff;
+                 text-shadow: 0 0 10px #e024ff; letter-spacing: 1px; }
+
+    #combat_log.state-chidori  { border-left-color:#b824ff; box-shadow:0 0 20px rgba(184,36,255,0.4); }
+    #combat_log.state-rasengan { border-left-color:#ff8800; box-shadow:0 0 20px rgba(255,136,0,0.4); }
+    #combat_log.state-clash    { border-left-color:#ff1100; animation:shake 0.4s infinite; }
+
+    @keyframes shake {
+      0%  { transform:translate(1px,1px)   scale(1.05); }
+      50% { transform:translate(-1px,-1px) scale(1.05); }
+      100%{ transform:translate(1px,-1px)  scale(1.05); }
+    }
+  </style>
+</head>
+<body>
+
+  <video id="v_src" autoplay playsinline></video>
+  <canvas id="out"></canvas>
+
+  <!-- Hidden video sources — drawn onto canvas, never shown as DOM elements -->
+  <video id="vid_rasengan" class="fx-src" src="assets/jeet_left_aura.mp4"  muted playsinline preload="auto" loop></video>
+  <video id="vid_chidori"  class="fx-src" src="assets/jeet_right_aura.mp4" muted playsinline preload="auto" loop></video>
+
+  <div id="combat_log">
+    <div class="log-title">JEET BANERJEE AR SYSTEM</div>
+    <div id="log_message" class="log-msg">// ANIME MODE STANDBY</div>
+  </div>
+
+  <script>
+    const vElement    = document.getElementById('v_src');
+    const cElement    = document.getElementById('out');
+    const ctx         = cElement.getContext('2d');
+    const vidRasengan = document.getElementById('vid_rasengan');
+    const vidChidori  = document.getElementById('vid_chidori');
+    const combatLog   = document.getElementById('combat_log');
+    const logMessage  = document.getElementById('log_message');
+
+    // State keyed by label string — no index desync
+    const wasOpen    = { Right: false, Left: false };
+    const jutsuScale = { Right: 0.8,   Left: 0.8  };
+    const SIZE = 600; // px size of the effect square drawn on canvas
+
+    // ── Draw video frame onto canvas with screen blend ────────────
+    // tx, ty = normalised MediaPipe coords [0..1]
+    // The canvas ctx is already flipped via ctx.scale(-1,1) so
+    // we just use tx directly — the flip handles mirroring.
+    function drawEffect(vid, tx, ty, scale) {
+      if (vid.readyState < 2) return; // not loaded yet
+
+      const cw = cElement.width;
+      const ch = cElement.height;
+
+      // Convert normalised → canvas pixels (already in flipped space)
+      const cx = tx * cw;
+      const cy = ty * ch;
+
+      const drawW = SIZE * scale;
+      const drawH = SIZE * scale;
+
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen'; // drops black bg, shows bright aura
+      ctx.drawImage(
+        vid,
+        cx - drawW / 2,        // centre effect on palm X
+        cy - drawH / 2 - 180,  // shift up above palm
+        drawW,
+        drawH
+      );
+      ctx.restore();
+    }
+
+    // ── Hand open/closed detection ────────────────────────────────
+    function checkOpen(pts) {
+      const wrist = pts[0];
+      const tips  = [8, 12, 16, 20];
+      const pips  = [6, 10, 14, 18];
+      let count = 0;
+      for (let i = 0; i < tips.length; i++) {
+        const td = Math.hypot(pts[tips[i]].x - wrist.x, pts[tips[i]].y - wrist.y);
+        const pd = Math.hypot(pts[pips[i]].x - wrist.x, pts[pips[i]].y - wrist.y);
+        if (td > pd) count++;
+      }
+      return count >= 3;
+    }
+
+    // ── MediaPipe results callback ────────────────────────────────
+    function onResults(res) {
+      const cw = vElement.videoWidth  || 1280;
+      const ch = vElement.videoHeight || 720;
+      cElement.width  = cw;
+      cElement.height = ch;
+
+      ctx.save();
+
+      // Mirror the entire canvas so camera feed appears correctly
+      ctx.translate(cw, 0);
+      ctx.scale(-1, 1);
+
+      ctx.clearRect(0, 0, cw, ch);
+      ctx.drawImage(res.image, 0, 0, cw, ch);
+
+      let showChidori = false, showRasengan = false;
+
+      if (
+        res.multiHandLandmarks?.length &&
+        res.multiHandLandmarks.length === res.multiHandedness?.length
+      ) {
+        res.multiHandLandmarks.forEach((pts, i) => {
+          const label   = res.multiHandedness[i].label; // 'Right' or 'Left'
+          const open    = checkOpen(pts);
+          const isRight = label === 'Right';
+
+          // Palm anchor = midpoint of wrist(0) and middle-MCP(9)
+          const tx = (pts[0].x + pts[9].x) / 2;
+          const ty = (pts[0].y + pts[9].y) / 2;
+
+          // Skeleton colours
+          const lineColor = open
+            ? (isRight ? '#ff8800' : '#b824ff')
+            : 'rgba(255,255,255,0.2)';
+
+          ctx.save();
+          ctx.shadowBlur  = open ? 15 : 0;
+          ctx.shadowColor = open ? (isRight ? '#ffaa00' : '#e024ff') : 'transparent';
+          drawConnectors(ctx, pts, HAND_CONNECTIONS, { color: lineColor, lineWidth: open ? 4 : 2 });
+          drawLandmarks(ctx,  pts, { color: '#ffffff', lineWidth: 1, radius: open ? 3 : 2 });
+          ctx.restore();
+
+          if (open) {
+            if (isRight) {
+              // ── RASENGAN (right hand) ──────────────────
+              if (!wasOpen.Right) {
+                jutsuScale.Right = 0.8;
+                vidRasengan.currentTime = 0;
+                vidRasengan.play().catch(console.warn);
+              }
+              jutsuScale.Right = Math.min(2.5, jutsuScale.Right + 0.015);
+              drawEffect(vidRasengan, tx, ty, jutsuScale.Right);
+              showRasengan = true;
+
+            } else {
+              // ── CHIDORI (left hand) ────────────────────
+              if (!wasOpen.Left) {
+                jutsuScale.Left = 0.8;
+                vidChidori.currentTime = 0;
+                vidChidori.play().catch(console.warn);
+              }
+              jutsuScale.Left = Math.min(2.5, jutsuScale.Left + 0.015);
+              drawEffect(vidChidori, tx, ty, jutsuScale.Left);
+              showChidori = true;
+            }
+
+          } else {
+            // Reset scale on close
+            if (isRight) jutsuScale.Right = 0.8;
+            else         jutsuScale.Left  = 0.8;
+          }
+
+          wasOpen[label] = open;
+        });
+      }
+
+      ctx.restore(); // restores the scale(-1,1) flip
+
+      // ── HUD ───────────────────────────────────────────
+      if (showChidori && showRasengan) {
+        combatLog.className  = 'state-clash';
+        logMessage.innerText = "⚠️ JUTSU CLASH DETECTED ⚠️";
+      } else if (showChidori) {
+        combatLog.className  = 'state-chidori';
+        logMessage.innerText = "⚡ ACTIVATING CHIDORI ⚡";
+      } else if (showRasengan) {
+        combatLog.className  = 'state-rasengan';
+        logMessage.innerText = "🌪️ ACTIVATING RASEN SHURIKEN 🌪️";
+      } else {
+        combatLog.className  = 'state-idle';
+        logMessage.innerText = "// ANIME MODE STANDBY";
+      }
+    }
+
+    // ── MediaPipe setup ───────────────────────────────────────────
+    const h = new Hands({
+      locateFile: (f) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`
+    });
+    h.setOptions({
+      maxNumHands: 2,
+      modelComplexity: 1,
+      minDetectionConfidence: 0.8,
+      minTrackingConfidence: 0.8
+    });
+    h.onResults(onResults);
+
+    const cam = new Camera(vElement, {
+      onFrame: async () => { await h.send({ image: vElement }); },
+      width: 1280,
+      height: 720
+    });
+    cam.start();
+  </script>
+</body>
+</html>
